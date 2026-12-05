@@ -7,6 +7,9 @@ A GitHub Action that automatically builds, tags, and pushes all services from a 
 - Builds and pushes all services to a **single Docker Hub repository**
 - Tags each service image as `<repository-name>:<service-name>` within the same repository
 - Supports multiple docker-compose files (e.g., using override files for CI)
+- Builds every image for `linux/amd64` and `linux/arm64` by default, so ARM hosts (Apple Silicon) pull it without emulation
+- Builds before it logs in: base images are pulled anonymously, and nothing reaches Docker Hub unless every service built
+- Also pushes `<service>-<short commit>`, a tag that is never moved
 - Optional Docker Hub README update from a markdown file
 - Works with GitHub organizations (uses `org/repo-name` format)
 
@@ -24,6 +27,8 @@ A GitHub Action that automatically builds, tags, and pushes all services from a 
 | `docker_hub_org_name` | Docker Hub organization/namespace name. If not provided, defaults to `docker_hub_username` | No | `docker_hub_username` |
 | `docker_hub_repository` | Docker Hub repository name. Can be full path (`org/repo-name`) or just repo name. If not provided, uses GitHub repository name | No | `${{ github.repository }}` |
 | `docker_compose_files` | Docker-compose files to use (space-separated, e.g., `docker-compose.yml docker-compose.ci.yml`). The action automatically adds `-f` flags. | No | `docker-compose.yml` |
+| `platforms` | The platforms each image is built for, comma-separated. Give one (`linux/amd64`) for a Dockerfile that only builds there | No | `linux/amd64,linux/arm64` |
+| `tag_commit` | Also push each image as `<service>-<short commit>` | No | `true` |
 | `update_readme` | Enable updating Docker Hub repository README | No | `false` |
 | `readme_path` | Path to markdown file for Docker Hub README | No | `./README.md` |
 | `docker_hub_personal_token` | Docker Hub Personal Access Token (used for README updates, and as fallback for pushing images if `docker_hub_org_token` is not provided) | No | - |
