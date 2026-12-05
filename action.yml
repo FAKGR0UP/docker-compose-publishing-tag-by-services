@@ -28,6 +28,14 @@ inputs:
     description: "Docker Hub repository name. Can be full path (org/repo-name) or just repo-name. If not provided, uses GitHub repository name."
     required: false
     default: ""
+  platforms:
+    description: "The platforms each image is built for (comma-separated). An image for both lets an Apple Silicon or ARM host pull it without emulation. Give one (e.g. 'linux/amd64') for a Dockerfile that only builds there."
+    required: false
+    default: "linux/amd64,linux/arm64"
+  tag_commit:
+    description: "Also push each image under '<service>-<short commit>', a tag that is never moved (optional, defaults to true)"
+    required: false
+    default: "true"
   update_readme:
     description: "Enable updating Docker Hub repository README (optional, defaults to false)"
     required: false
@@ -37,216 +45,186 @@ inputs:
     required: false
     default: "./README.md"
 
+outputs:
+  repository:
+    description: "The Docker Hub repository the images were pushed to (org/name)"
+    value: ${{ steps.settings.outputs.repository }}
+  services:
+    description: "The services built and pushed, space-separated (empty when the compose files build none)"
+    value: ${{ steps.services.outputs.buildable }}
+
 runs:
   using: "composite"
   steps:
-    - name: Determine Docker Hub token
-      id: docker_token
+    # Every input reaches the shell through the environment, never pasted into a script: a value
+    # can't end a command or start one. The token is never written to a step output.
+    - name: Resolve the repository and the compose files
+      id: settings
       shell: bash
+      env:
+        IN_USERNAME: ${{ inputs.docker_hub_username }}
+        IN_ORG: ${{ inputs.docker_hub_org_name }}
+        IN_REPOSITORY: ${{ inputs.docker_hub_repository }}
+        IN_FILES: ${{ inputs.docker_compose_files }}
+        IN_PLATFORMS: ${{ inputs.platforms }}
+        HAS_TOKEN: ${{ (inputs.docker_hub_org_token != '' || inputs.docker_hub_personal_token != '') && 'yes' || 'no' }}
+        GITHUB_REPO: ${{ github.repository }}
       run: |
-        if [ -n "${{ inputs.docker_hub_org_token }}" ]; then
-          DOCKER_TOKEN="${{ inputs.docker_hub_org_token }}"
-        elif [ -n "${{ inputs.docker_hub_personal_token }}" ]; then
-          DOCKER_TOKEN="${{ inputs.docker_hub_personal_token }}"
-        else
-          echo "Error: Either docker_hub_org_token or docker_hub_personal_token must be provided"
+        set -euo pipefail
+        if [ "$HAS_TOKEN" != yes ]; then
+          echo "::error::Either docker_hub_org_token or docker_hub_personal_token must be provided"
           exit 1
         fi
-        echo "token=$DOCKER_TOKEN" >> $GITHUB_OUTPUT
-
-    - name: Determine Docker Hub organization name
-      id: docker_org
-      shell: bash
-      run: |
-        if [ -n "${{ inputs.docker_hub_org_name }}" ]; then
-          DOCKER_HUB_ORG="${{ inputs.docker_hub_org_name }}"
-        else
-          DOCKER_HUB_ORG="${{ inputs.docker_hub_username }}"
+        org=$(printf '%s' "${IN_ORG:-$IN_USERNAME}" | tr '[:upper:]' '[:lower:]')
+        case "$IN_REPOSITORY" in
+          "") repository="$org/${GITHUB_REPO#*/}" ;;
+          */*) repository="$IN_REPOSITORY" ;;
+          *) repository="$org/$IN_REPOSITORY" ;;
+        esac
+        repository=$(printf '%s' "$repository" | tr '[:upper:]' '[:lower:]')
+        if ! printf '%s' "$repository" | grep -Eq '^[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$'; then
+          echo "::error::'$repository' is not a Docker Hub repository name (org/name)"
+          exit 1
         fi
-        DOCKER_HUB_ORG=$(echo "$DOCKER_HUB_ORG" | tr '[:upper:]' '[:lower:]')
-        echo "org=$DOCKER_HUB_ORG" >> $GITHUB_OUTPUT
+        if ! printf '%s' "$IN_PLATFORMS" | grep -Eq '^[a-z0-9/]+(,[a-z0-9/]+)*$'; then
+          echo "::error::platforms must be a comma-separated list like linux/amd64,linux/arm64"
+          exit 1
+        fi
+        # The files, one per line; a leading `-f` (the old way to give them) is dropped.
+        files=()
+        for f in $IN_FILES; do
+          [ "$f" = "-f" ] || files+=("$f")
+        done
+        if [ "${#files[@]}" -eq 0 ]; then
+          echo "::error::docker_compose_files names no file"
+          exit 1
+        fi
+        for f in "${files[@]}"; do
+          [ -f "$f" ] || { echo "::error::compose file '$f' not found"; exit 1; }
+        done
+        {
+          echo "org=$org"
+          echo "repository=$repository"
+          echo "files<<COMPOSE_FILES_EOF"
+          printf '%s\n' "${files[@]}"
+          echo "COMPOSE_FILES_EOF"
+        } >> "$GITHUB_OUTPUT"
+        echo "Docker Hub repository: $repository"
+
+    # The compose files as Compose itself reads them (merged, paths absolute), so the services
+    # with a build are read from data, not searched for in text.
+    - name: Find the services to build
+      id: services
+      shell: bash
+      env:
+        FILES: ${{ steps.settings.outputs.files }}
+      run: |
+        set -euo pipefail
+        args=()
+        while IFS= read -r f; do
+          [ -n "$f" ] && args+=(-f "$f")
+        done <<< "$FILES"
+        resolved="$RUNNER_TEMP/compose.publish.yaml"
+        docker compose "${args[@]}" config > "$resolved"
+        buildable=$(docker compose "${args[@]}" config --format json | jq -r '[.services | to_entries[] | select(.value.build != null) | .key] | join(" ")')
+        for s in $buildable; do
+          if ! printf '%s' "$s" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}$'; then
+            echo "::error::service '$s' can't be a Docker tag (letters, digits, '_', '.', '-')"
+            exit 1
+          fi
+        done
+        if [ -z "$buildable" ]; then
+          echo "::warning::No service of the compose files has a build: nothing to publish"
+        else
+          echo "Services to build and push: $buildable"
+        fi
+        echo "buildable=$buildable" >> "$GITHUB_OUTPUT"
+        echo "resolved=$resolved" >> "$GITHUB_OUTPUT"
+
+    - name: Set up QEMU
+      if: steps.services.outputs.buildable != ''
+      uses: docker/setup-qemu-action@v3
+
+    # A builder that reaches the staging registry below on the runner's own loopback.
+    - name: Set up Buildx
+      if: steps.services.outputs.buildable != ''
+      id: buildx
+      uses: docker/setup-buildx-action@v3
+      with:
+        driver-opts: network=host
+        buildkitd-config-inline: |
+          [registry."localhost:5000"]
+            http = true
+
+    # The images are built before the login, into a registry on the runner: base images are
+    # pulled anonymously (an organization token may not read other namespaces), and nothing
+    # reaches Docker Hub unless every service built for every platform.
+    - name: Build every service for every platform
+      if: steps.services.outputs.buildable != ''
+      shell: bash
+      env:
+        REPOSITORY: ${{ steps.settings.outputs.repository }}
+        SERVICES: ${{ steps.services.outputs.buildable }}
+        RESOLVED: ${{ steps.services.outputs.resolved }}
+        PLATFORMS: ${{ inputs.platforms }}
+      run: |
+        set -euo pipefail
+        docker rm -f compose-publish-staging >/dev/null 2>&1 || true
+        docker run -d --name compose-publish-staging -p 127.0.0.1:5000:5000 registry:2 >/dev/null
+        for _ in $(seq 1 30); do
+          curl -fsS http://localhost:5000/v2/ >/dev/null 2>&1 && break
+          sleep 1
+        done
+        sets=()
+        targets=()
+        for s in $SERVICES; do
+          # Bake names a compose service with its dots made underscores.
+          t=${s//./_}
+          targets+=("$t")
+          sets+=(--set "$t.tags=localhost:5000/$REPOSITORY:$s" --set "$t.platform=$PLATFORMS")
+        done
+        docker buildx bake -f "$RESOLVED" "${sets[@]}" --push "${targets[@]}"
 
     - name: Login to Docker Hub
+      if: steps.services.outputs.buildable != ''
       uses: docker/login-action@v3
       with:
-        username: ${{ steps.docker_org.outputs.org }}
-        password: ${{ steps.docker_token.outputs.token }}
+        username: ${{ steps.settings.outputs.org }}
+        password: ${{ inputs.docker_hub_org_token || inputs.docker_hub_personal_token }}
         registry: docker.io
 
-    - name: Determine Docker Hub repository name
-      id: repo_name
+    - name: Push every service to Docker Hub
+      if: steps.services.outputs.buildable != ''
       shell: bash
+      env:
+        REPOSITORY: ${{ steps.settings.outputs.repository }}
+        SERVICES: ${{ steps.services.outputs.buildable }}
+        TAG_COMMIT: ${{ inputs.tag_commit }}
+        COMMIT: ${{ github.sha }}
       run: |
-        DOCKER_HUB_ORG="${{ steps.docker_org.outputs.org }}"
-        if [ -n "${{ inputs.docker_hub_repository }}" ]; then
-          REPO_INPUT="${{ inputs.docker_hub_repository }}"
-          if echo "$REPO_INPUT" | grep -q '/'; then
-            DOCKER_HUB_REPO="$REPO_INPUT"
-          else
-            DOCKER_HUB_REPO="${DOCKER_HUB_ORG}/${REPO_INPUT}"
+        set -euo pipefail
+        {
+          echo "### Published to Docker Hub"
+          echo
+          echo "| Image | Digest |"
+          echo "|---|---|"
+        } >> "$GITHUB_STEP_SUMMARY"
+        for s in $SERVICES; do
+          echo "::group::$REPOSITORY:$s"
+          tags=(-t "docker.io/$REPOSITORY:$s")
+          if [ "$TAG_COMMIT" = "true" ]; then
+            tags+=(-t "docker.io/$REPOSITORY:$s-${COMMIT:0:7}")
           fi
-        else
-          GITHUB_REPO="${{ github.repository }}"
-          REPO_NAME=$(echo "$GITHUB_REPO" | cut -d'/' -f2)
-          DOCKER_HUB_REPO="${DOCKER_HUB_ORG}/${REPO_NAME}"
-        fi
-        DOCKER_HUB_REPO=$(echo "$DOCKER_HUB_REPO" | tr '[:upper:]' '[:lower:]')
-        echo "Using Docker Hub organization: $DOCKER_HUB_ORG"
-        echo "Using Docker Hub repository: $DOCKER_HUB_REPO"
-        echo "docker_hub_repo=$DOCKER_HUB_REPO" >> $GITHUB_OUTPUT
-
-    - name: Process docker-compose files
-      id: compose_files
-      shell: bash
-      run: |
-        FILES="${{ inputs.docker_compose_files }}"
-        if echo "$FILES" | grep -q "^-f"; then
-          COMPOSE_FILES="$FILES"
-        else
-          COMPOSE_FILES=""
-          for FILE in $FILES; do
-            if [ -n "$COMPOSE_FILES" ]; then
-              COMPOSE_FILES="$COMPOSE_FILES -f $FILE"
-            else
-              COMPOSE_FILES="-f $FILE"
-            fi
-          done
-        fi
-        echo "Using docker-compose files: $COMPOSE_FILES"
-        echo "compose_files=$COMPOSE_FILES" >> $GITHUB_OUTPUT
-
-    - name: Parse docker-compose services
-      id: parse_services
-      shell: bash
-      run: |
-        set -e
-        SERVICES=$(docker compose ${{ steps.compose_files.outputs.compose_files }} config --services)
-        echo "Found services: $SERVICES"
-        echo "services<<EOF" >> $GITHUB_OUTPUT
-        echo "$SERVICES" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
-
-    - name: Get project name
-      id: project_name
-      shell: bash
-      run: |
-        PROJECT_NAME=$(docker compose ${{ steps.compose_files.outputs.compose_files }} config --format json 2>/dev/null | grep -o '"name":"[^"]*"' | head -1 | cut -d'"' -f4 || basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]-')
-        echo "Project name: $PROJECT_NAME"
-        echo "project_name=$PROJECT_NAME" >> $GITHUB_OUTPUT
-
-    - name: Identify services to build
-      id: buildable_services
-      shell: bash
-      run: |
-        set -e
-        SERVICES="${{ steps.parse_services.outputs.services }}"
-        BUILDABLE=""
-        echo "Checking which services need to be built..."
-        for SERVICE in $SERVICES; do
-          HAS_BUILD=$(docker compose ${{ steps.compose_files.outputs.compose_files }} config 2>/dev/null | grep -A 50 "^  $SERVICE:" | grep -E "^\s+build:" | head -1 || echo "")
-          if [ -n "$HAS_BUILD" ]; then
-            echo "✓ Service '$SERVICE' has build configuration - will be built and pushed"
-            if [ -n "$BUILDABLE" ]; then
-              BUILDABLE="$BUILDABLE $SERVICE"
-            else
-              BUILDABLE="$SERVICE"
-            fi
-          else
-            echo "✗ Service '$SERVICE' uses external image - will be skipped"
-          fi
-        done
-        if [ -z "$BUILDABLE" ]; then
-          echo "Warning: No services found with build configuration"
-        else
-          echo "Services to build and push: $BUILDABLE"
-        fi
-        echo "buildable_services<<EOF" >> $GITHUB_OUTPUT
-        echo "$BUILDABLE" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
-
-    - name: Build services
-      if: steps.buildable_services.outputs.buildable_services != ''
-      shell: bash
-      run: |
-        BUILDABLE_SERVICES="${{ steps.buildable_services.outputs.buildable_services }}"
-        if [ -z "$BUILDABLE_SERVICES" ]; then
-          echo "No services to build"
-          exit 0
-        fi
-        echo "Building services: $BUILDABLE_SERVICES"
-        for SERVICE in $BUILDABLE_SERVICES; do
-          echo "Building service: $SERVICE"
-          docker compose ${{ steps.compose_files.outputs.compose_files }} build "$SERVICE"
-        done
-        echo "Build completed successfully"
-
-    - name: Tag and push services
-      if: steps.buildable_services.outputs.buildable_services != ''
-      shell: bash
-      run: |
-        set -e
-        DOCKER_HUB_REPO="${{ steps.repo_name.outputs.docker_hub_repo }}"
-        PROJECT_NAME="${{ steps.project_name.outputs.project_name }}"
-        BUILDABLE_SERVICES="${{ steps.buildable_services.outputs.buildable_services }}"
-        if [ -z "$BUILDABLE_SERVICES" ]; then
-          echo "No services to push"
-          exit 0
-        fi
-        for SERVICE in $BUILDABLE_SERVICES; do
-          echo "::group::Processing service: $SERVICE"
-          IMAGE_NAME=""
-          COMPOSE_IMAGES_OUTPUT=$(docker compose ${{ steps.compose_files.outputs.compose_files }} images "$SERVICE" 2>/dev/null || echo "")
-          if [ -n "$COMPOSE_IMAGES_OUTPUT" ]; then
-            IMAGE_NAME=$(echo "$COMPOSE_IMAGES_OUTPUT" | grep -v "CONTAINER" | grep -v "^$" | awk 'NR>1 {print $1":"$2; exit}' | head -1 || echo "")
-            if [ -z "$IMAGE_NAME" ] || [ "$IMAGE_NAME" = ":" ]; then
-              IMAGE_NAME=$(echo "$COMPOSE_IMAGES_OUTPUT" | grep -v "CONTAINER" | grep -v "^$" | awk 'NR>1 {print $1; exit}' | head -1 || echo "")
-            fi
-          fi
-          if [ -z "$IMAGE_NAME" ] || [ "$IMAGE_NAME" = "null" ]; then
-            IMAGE_NAME=$(docker compose ${{ steps.compose_files.outputs.compose_files }} config 2>/dev/null | grep -A 30 "^  $SERVICE:" | grep -E "^\s+image:" | head -1 | sed 's/.*image:[[:space:]]*//' | tr -d '"' | xargs || echo "")
-          fi
-          if [ -z "$IMAGE_NAME" ] || [ "$IMAGE_NAME" = "null" ]; then
-            for PATTERN in "${PROJECT_NAME}-${SERVICE}:latest" "${PROJECT_NAME}_${SERVICE}:latest" "${PROJECT_NAME}-${SERVICE}" "${PROJECT_NAME}_${SERVICE}"; do
-              if docker image inspect "$PATTERN" >/dev/null 2>&1; then
-                IMAGE_NAME="$PATTERN"
-                break
-              fi
-            done
-          fi
-          if [ -z "$IMAGE_NAME" ] || [ "$IMAGE_NAME" = "null" ]; then
-            echo "Searching for image containing service name: $SERVICE"
-            IMAGE_NAME=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -iE "(^|/)$SERVICE(:|$)" | head -1 || echo "")
-          fi
-          if [ -z "$IMAGE_NAME" ] || [ "$IMAGE_NAME" = "null" ]; then
-            echo "Error: Could not determine image name for service $SERVICE"
-            echo "Available images:"
-            docker images
-            exit 1
-          fi
-          if ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
-            echo "Warning: Image $IMAGE_NAME does not exist locally"
-            echo "Checking if this is an external image that should be skipped..."
-            HAS_BUILD=$(docker compose ${{ steps.compose_files.outputs.compose_files }} config 2>/dev/null | grep -A 50 "^  $SERVICE:" | grep -E "^\s+build:" | head -1 || echo "")
-            if [ -z "$HAS_BUILD" ]; then
-              echo "Service '$SERVICE' uses external image '$IMAGE_NAME' without build configuration - skipping"
-              echo "::endgroup::"
-              continue
-            fi
-            echo "Error: Image $IMAGE_NAME does not exist and service has build configuration"
-            echo "Available images:"
-            docker images
-            exit 1
-          fi
-          echo "Found image: $IMAGE_NAME"
-          DOCKER_HUB_IMAGE="${DOCKER_HUB_REPO}:${SERVICE}"
-          echo "Tagging $IMAGE_NAME as $DOCKER_HUB_IMAGE"
-          docker tag "$IMAGE_NAME" "$DOCKER_HUB_IMAGE"
-          echo "Pushing $DOCKER_HUB_IMAGE to Docker Hub..."
-          docker push "$DOCKER_HUB_IMAGE"
-          echo "Successfully pushed $DOCKER_HUB_IMAGE"
+          docker buildx imagetools create "${tags[@]}" "localhost:5000/$REPOSITORY:$s"
+          digest=$(docker buildx imagetools inspect "docker.io/$REPOSITORY:$s" --format '{{json .Manifest}}' | jq -r '.digest')
+          echo "| \`$REPOSITORY:$s\` | \`$digest\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "::endgroup::"
         done
-        echo "All buildable services have been built and pushed to Docker Hub"
+
+    - name: Remove the staging registry
+      if: always() && steps.services.outputs.buildable != ''
+      shell: bash
+      run: docker rm -f compose-publish-staging >/dev/null 2>&1 || true
 
     - name: Update Docker Hub README
       if: inputs.update_readme == 'true' && inputs.docker_hub_personal_token != '' && inputs.docker_hub_username != ''
@@ -254,5 +232,5 @@ runs:
       with:
         username: ${{ inputs.docker_hub_username }}
         password: ${{ inputs.docker_hub_personal_token }}
-        repository: ${{ steps.repo_name.outputs.docker_hub_repo }}
+        repository: ${{ steps.settings.outputs.repository }}
         readme-filepath: ${{ inputs.readme_path }}
